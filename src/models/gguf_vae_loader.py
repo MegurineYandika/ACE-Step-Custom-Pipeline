@@ -67,10 +67,11 @@ def _gguf_tensor_to_owned_torch(tensor_info: Any, target_dtype: torch.dtype) -> 
     elif t_type == GGMLQuantizationType.F16:
         arr = np.array(raw, dtype=np.float16, copy=True)
     elif t_type == GGMLQuantizationType.BF16:
-        # BF16 is stored as raw uint16 bits in GGUF -> widen to uint32 << 16 -> view float32
-        u16 = np.array(raw, copy=True).view(np.uint16)
+        # BF16 is stored as raw uint8 bytes (2 bytes per element) in GGML reverse-axis order.
+        # Viewing as uint16 yields the exact PyTorch element shape `(..., N)`.
+        u16 = np.ascontiguousarray(raw, dtype=np.uint8).copy().view(np.uint16)
         u32 = u16.astype(np.uint32) << 16
-        arr = u32.view(np.float32).reshape(raw.shape)
+        arr = u32.view(np.float32).reshape(u16.shape)
     else:
         arr = np.array(dequantize(raw, t_type), dtype=np.float32, copy=True)
 

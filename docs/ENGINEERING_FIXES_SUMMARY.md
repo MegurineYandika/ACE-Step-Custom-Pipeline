@@ -219,3 +219,38 @@ To test whether `BoN=2` candidate reranking improves `5Hz-LM-4B FP8` quality eno
 - **Recommendation:** Because `5Hz-LM-4B FP8` + `OnTheGoLoopDetector` already prevents loop collapse on Pass 1 (`0` interventions across all 5 genres), **retain `BoN=1` (`Mean C`) as the production default for `4B FP8`**—delivering **`1.89×` faster end-to-end throughput (`2.32×` faster Stage 1A)** and higher mean Primary (`0.6054` vs `0.5776`) and Peak-10s (`0.6680` vs `0.6430`) CLAP alignment without entropy-proxy regression on electronic genres.
 
 
+
+---
+
+## 7. Controlled 5-Genre 120s VAE Ablation (`wf_fp8_vae_ablation_120s`)
+
+Using the **exact bit-for-bit identical Stage 2 latents** (`[1, 3000, 64]`, `bf16`) cached from `wf_fp8_full_120s_5run` (`5Hz-LM-4B FP8` + `DiT 4B-XL FP8`, `Heun 32` steps / `63` NFE, `120.0s`, seeds `301–305`), all four new VAE configurations were evaluated against the `Mean C` baseline (`default` Oobleck FP32) through identical `htdemucs_6s clean_air` mastering and safetensors Dual-CLAP evaluation.
+
+- **JSON Artifact:** `outputs/wf_fp8_vae_ablation_120s/benchmark_summary.json`
+- **Scripts:** `scripts/run_vae_ablation_120s.py`, `scripts/eval_vae_ablation_120s.py`
+- **Bug Caught & Fixed:** Fixed BF16 GGUF tensor reshape in `src/models/gguf_vae_loader.py` (`raw.shape` byte-dimension vs `u16.shape` element-dimension for `GGMLQuantizationType.BF16`).
+- **Guardrail Verification:** All stages stayed well below `7,200.0 MB` peak VRAM with **`0.0 MB` post-purge residual VRAM**.
+
+### 7.1 5-Genre Mean Comparison (`120.0s`, Seeds `301–305`)
+
+| Configuration | Primary CLAP | Peak-10s CLAP | MusicCLAP (fused) | Rolloff 85% (Hz) | HF >4 kHz (%) | Stage 3A (s) | Stage 3B (s) | Peak VRAM S3A | Peak VRAM S3B | Residual |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline (`Mean C`):** `default` Oobleck FP32 | **`0.6054`** | `0.6680` | `0.0076` | `2,373.5` | `5.86%` | `7.60s` | — | `4,348.6 MB` | — | `0.0 MB` |
+| **`scragvae`** (Safetensors, FP32 tiled) | `0.6009` | `0.6671` | `0.0052` | `2,327.3` | **`6.79%`** *(+15.9%)* | `6.31s` | — | **`2,232.3 MB`** *(-48.7%)* | — | `0.0 MB` |
+| **`scragvae_gguf`** (GGUF BF16 → FP32 tiled) | `0.6034` | **`0.6681`** | `0.0055` | `2,216.0` | `6.62%` *(+13.0%)* | **`5.98s`** *(-21%)* | — | `2,555.2 MB` *(-41.2%)* | — | `0.0 MB` |
+| **`default` + `hotstep_pp_vae_f32`** (`mix=1.0`) | `0.5929` | `0.6632` | **`0.0077`** | `1,788.0` | `4.43%` | `7.60s` | `11.55s` | `4,348.6 MB` | `3,293.2 MB` | `0.0 MB` |
+| **`scragvae` + `hotstep_pp_vae_f32`** (`mix=1.0`) | `0.5912` | `0.6631` | `0.0060` | `1,896.0` | `5.11%` | `6.31s` | `11.58s` | `2,232.3 MB` | `3,293.2 MB` | `0.0 MB` |
+
+### 7.2 Per-Genre Breakdown (`Δ Primary CLAP` vs `Mean C`)
+
+| Genre (`Seed`) | `scragvae` CLAP (`Δ`) / HF>4k | `scragvae_gguf` CLAP (`Δ`) / HF>4k | `default + pp_vae` CLAP (`Δ`) / HF>4k | `scragvae + pp_vae` CLAP (`Δ`) / HF>4k |
+| :--- | :---: | :---: | :---: | :---: |
+| **Melodic D&B (`301`)** | `0.6000` (`-0.0246`) / `2.92%` | `0.6040` (`-0.0207`) / `2.94%` | `0.6108` (`-0.0138`) / `1.93%` | `0.5904` (`-0.0342`) / `2.26%` |
+| **Acid Trance (`302`)** | `0.5585` (`+0.0046`) / **`15.89%`** | `0.5645` (`+0.0106`) / `15.36%` | `0.5714` (`+0.0175`) / `9.76%` | **`0.5771` (`+0.0232`)** / `11.60%` |
+| **Post-Rock Orch (`303`)** | `0.5648` (`-0.0066`) / `2.21%` | `0.5609` (`-0.0105`) / `2.15%` | `0.5557` (`-0.0157`) / `1.33%` | `0.5490` (`-0.0224`) / `1.72%` |
+| **Prog Metal/Djent (`304`)** | `0.5960` (`-0.0064`) / `6.46%` | `0.6000` (`-0.0024`) / `6.23%` | `0.5589` (`-0.0435`) / `4.97%` | `0.5720` (`-0.0304`) / `4.98%` |
+| **Jazz Fusion/Funk (`305`)** | `0.6854` (`+0.0107`) / `6.49%` | **`0.6875` (`+0.0128`)** / `6.43%` | `0.6676` (`-0.0071`) / `4.15%` | `0.6676` (`-0.0071`) / `5.00%` |
+
+**Takeaway:**
+- **`ScragVAE` (`scragvae` / `scragvae_gguf`)** boosts high-frequency energy (`>4 kHz`) across all 5 genres (`5.86% → 6.79%` / `6.62%`), cuts Stage 3A peak VRAM by **41–49%** (`4,348.6 MB → 2,232.3–2,555.2 MB`), decodes **17–21% faster** (`5.98–6.31s/track`), and matches baseline semantic alignment (`Peak-10s CLAP = 0.6681` vs `0.6680`).
+- **`HOT-Step-CPP-PP-VAE F32`** at full `mix=1.0` improves Acid Trance (`302`, `+0.0175` to `+0.0232` CLAP) and widens dynamic range, but softens HF transients on dense guitar mixes (Prog Metal `304`, `-0.0435` CLAP) and adds `+11.6s/track`; recommended only as a subtle blend (`mix=0.25–0.40`).
