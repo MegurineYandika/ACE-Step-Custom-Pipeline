@@ -1,0 +1,39 @@
+# Virtual environments & Python caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Upstream reference repos & external codebases (ignored per project policy)
+references/
+
+# Model weights, checkpoints & binary artifacts
+/checkpoints/
+/models/
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.bin
+
+# Generated audio, stems & archives
+outputs/
+*.wav
+*.flac
+*.mp3
+*.zip
+
+# Runtime caches, logs & benchmark scratch outputs
+.runtime_cache/
+.gradio/
+logs/
+*.log
+*.tmp
+benchmarks/wavefront_cache/
+benchmarks/*.csv
+benchmarks/*.json
+
+# Frontend build & dependency artifacts
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
