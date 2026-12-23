@@ -89,6 +89,8 @@ class RunConfig:
     time_signature: Optional[str] = None
     vocal_language: Optional[str] = None
     instrumental: bool = False
+    auto_structure: bool = True
+    auto_structure_mode: str = "instruct"
     auto_hiragana: bool = True
     # Stage 1a: 5Hz LM Planner
     lm_variant: str = "1.7b"
@@ -105,6 +107,7 @@ class RunConfig:
     model_variant: str = "4b-xl"
     dit_precision: str = "auto"
     solver: str = "heun"
+    solver_eta: float = 0.10
     steps: int = 32
     guidance: float = 7.0
     shift: float = 3.0
@@ -157,6 +160,7 @@ def _build_synthesis_request(cfg: RunConfig, compute_clap: bool = False) -> tupl
         lyrics=cfg.lyrics,
         duration_seconds=float(cfg.duration),
         solver_name=cfg.solver,
+        solver_eta=float(cfg.solver_eta),
         num_inference_steps=int(cfg.steps),
         guidance_scale=float(cfg.guidance),
         timestep_shift=float(cfg.shift),
@@ -192,6 +196,8 @@ def _build_synthesis_request(cfg: RunConfig, compute_clap: bool = False) -> tupl
         remix_mode=cfg.remix_mode,
         remix_strength=float(cfg.remix_strength),
         instrumental=bool(cfg.instrumental),
+        auto_structure=bool(cfg.auto_structure),
+        auto_structure_mode=str(cfg.auto_structure_mode or "instruct"),
         auto_hiragana=bool(cfg.auto_hiragana),
         vae_variant=str(cfg.vae_variant or "default"),
         vae_custom_path=cfg.vae_path,
@@ -363,6 +369,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--time-signature", type=str, default=None, help="Optional time signature (e.g. '4').")
     parser.add_argument("--vocal-language", type=str, default=None, help="Optional vocal language code (e.g. 'ja', 'en').")
     parser.add_argument("--instrumental", action="store_true", help="Enable canonical [Instrumental] mode + vocal suppression.")
+    parser.add_argument(
+        "--auto-structure",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-adapt dynamic song structure tags ([Intro]->[Verse]->[Chorus]->[Outro]) in Instrumental Mode (default: True).",
+    )
+    parser.add_argument(
+        "--auto-structure-mode",
+        type=str,
+        default="instruct",
+        choices=["instruct", "lm_two_step", "template", "off"],
+        help="Instrumental structure planner mode: 'instruct' (Stage 0 Qwen3-1.7B -> 0 MB purge), 'lm_two_step' (Stage 1a 5Hz-LM self-planning), 'template' (CPU), or 'off' (default: instruct).",
+    )
     parser.add_argument("--no-auto-hiragana", action="store_true", help="Disable Stage 0 Japanese Auto-Hiragana conversion.")
 
     # Stage 1a: 5Hz LM Planner
@@ -433,6 +452,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="DiT precision override ('auto' -> fp8 W8A16 for 4b-xl, bf16 for 2b).",
     )
     parser.add_argument("--solver", type=str, default="heun", choices=list(SUPPORTED_SOLVERS), help="ODE solver (default: heun).")
+    parser.add_argument("--solver-eta", type=float, default=0.10, help="SDE noise scale eta for yandika_cross_orde_sde (default: 0.10).")
     parser.add_argument("--steps", type=int, default=32, help="Primary ODE solver step count (recommended Heun default: 32-40; default: 32).")
     parser.add_argument(
         "--guidance",
@@ -630,6 +650,8 @@ def _expand_run_configs(args: argparse.Namespace) -> List[RunConfig]:
         time_signature=args.time_signature,
         vocal_language=args.vocal_language,
         instrumental=bool(args.instrumental),
+        auto_structure=bool(args.auto_structure),
+        auto_structure_mode=str(args.auto_structure_mode),
         auto_hiragana=not bool(args.no_auto_hiragana),
         lm_variant=args.lm_variant,
         lm_precision=args.lm_precision,
@@ -644,6 +666,7 @@ def _expand_run_configs(args: argparse.Namespace) -> List[RunConfig]:
         model_variant=args.model_variant,
         dit_precision=args.dit_precision,
         solver=args.solver,
+        solver_eta=float(args.solver_eta),
         steps=args.steps,
         guidance=args.guidance,
         shift=args.shift,

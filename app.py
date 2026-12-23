@@ -631,8 +631,21 @@ def _render_order_legend() -> str:
         '    <span><strong>ab2, dpmpp_2m</strong> (1 NFE) • <strong>heun, midpoint, ralston</strong> (2 NFE)</span></div>'
         '  <div class="order-row"><span class="ord-badge ord-3">ORDER 3</span>'
         '    <span><strong>ab3</strong> (1 NFE +4 startup) • <strong>rk3</strong> (3 NFE/step)</span></div>'
+        '  <div class="order-row"><span class="ord-badge ord-3">HYBRID</span>'
+        '    <span><strong>yandika_cross_orde</strong>, <strong>yandika_cross_orde_sde</strong> (PCE 3 NFE → Euler 1 NFE)</span></div>'
         '</div>'
     )
+
+
+def _render_solver_formula_outputs(solver_key: str) -> Tuple[str, str]:
+    """Return `(katex_markdown, raw_latex)` for the selected ODE solver from `SOLVER_REGISTRY`."""
+    spec = SOLVER_REGISTRY.get(str(solver_key or "heun").strip().lower()) or SOLVER_REGISTRY["heun"]
+    md = (
+        f"**{spec.display_name}**  \n"
+        f"_{spec.description}_\n\n"
+        f"$$\n{spec.latex_formula}\n$$"
+    )
+    return md, spec.latex_formula
 
 
 def _render_kpi_cards(
@@ -1600,7 +1613,22 @@ def build_ui() -> gr.Blocks:
                     ctrl_solver = gr.Dropdown(
                         label="Active Flow-Matching ODE Solver",
                         choices=GROUPED_SOLVER_CHOICES,
-                        value="ab3",
+                        value="heun",
+                    )
+                    _init_formula_md, _init_formula_raw = _render_solver_formula_outputs("heun")
+                    ctrl_solver_formula_md = gr.Markdown(
+                        value=_init_formula_md,
+                        latex_delimiters=[
+                            {"left": "$$", "right": "$$", "display": True},
+                            {"left": "$", "right": "$", "display": False},
+                        ],
+                    )
+                    ctrl_solver_latex_raw = gr.Code(
+                        label="Raw LaTeX Formula (Copy to Overleaf / Thesis)",
+                        value=_init_formula_raw,
+                        language=None,
+                        interactive=False,
+                        lines=2,
                     )
                     ctrl_dit = gr.Dropdown(
                         label="Pemilihan Model DiT (2B & 4B XL Non-Distilled; turbo excluded)",
@@ -2021,6 +2049,12 @@ def build_ui() -> gr.Blocks:
                 t1_stem_status,
                 hw_bar_html,
             ],
+        )
+
+        ctrl_solver.change(
+            fn=_render_solver_formula_outputs,
+            inputs=[ctrl_solver],
+            outputs=[ctrl_solver_formula_md, ctrl_solver_latex_raw],
         )
 
         for _ctrl in (ctrl_dit, ctrl_dit_render_mode, ctrl_lm_model, ctrl_lm_render_mode, ctrl_use_lm):

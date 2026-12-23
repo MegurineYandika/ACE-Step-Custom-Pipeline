@@ -245,6 +245,7 @@ class LMPlanOutput:
     planned_caption: str = ""
     planned_metadata: Dict[str, Any] = field(default_factory=dict)
     raw_text: str = ""
+    planned_lyrics: Optional[str] = None
 
 
 _LM_TOKENIZER_CACHE: Dict[str, Any] = {}
@@ -1003,6 +1004,7 @@ class FiveHzLMPlanner:
             planned_caption=planned_caption,
             planned_metadata=planned_meta,
             raw_text=gen_text,
+            planned_lyrics=effective_lyrics,
         )
 
     @torch.inference_mode()
@@ -1020,6 +1022,7 @@ class FiveHzLMPlanner:
         cfg_scale: float = 2.0,
         repetition_penalty: float = 1.12,
         loop_detector: Optional[Any] = None,
+        self_plan_structure: bool = False,
     ) -> LMPlanOutput:
         """Run seeded deterministic two-phase 5Hz LM planning ONCE and immediately purge VRAM & RAM.
 
@@ -1051,8 +1054,73 @@ class FiveHzLMPlanner:
         lm, tokenizer = self._load_lm_bf16()
         cot_static = None
         cot_inputs = None
+        effective_lyrics = lyrics
         try:
-            user_prompt = f"# Caption\n{caption.strip()}\n\n# Lyric\n{lyrics.strip()}\n"
+            # --- Optional Phase 0 (Two-Stage Self-Planning on the ALREADY-LOADED 5Hz LM, 0 MB extra VRAM) ---
+            if bool(self_plan_structure):
+                from src.models.structure_planner import (
+                    build_structure_planner_messages,
+                    sanitize_llm_structure_tags,
+                )
+                from src.preprocess.instrumental_structure import CANONICAL_INSTRUMENTAL_TAG
+
+                lm_device = next(lm.parameters()).device
+                struct_msgs = build_structure_planner_messages(
+                    prompt_tags=caption,
+                    duration_seconds=duration_seconds,
+                    bpm=bpm,
+                )
+                try:
+                    struct_chat = tokenizer.apply_chat_template(
+                        struct_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                except TypeError:
+                    struct_chat = tokenizer.apply_chat_template(
+                        struct_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                raw_s_in = tokenizer(struct_chat, return_tensors="pt")
+                s_in = {
+                    k: v.to(lm_device)
+                    for k, v in raw_s_in.items()
+                    if k in ("input_ids", "attention_mask")
+                }
+                s_prompt_len = int(s_in["input_ids"].shape[1])
+                with bf16_autocast_context(lm_device, self.dtype):
+                    s_out = lm.generate(
+                        **s_in,
+                        max_new_tokens=256,
+                        do_sample=True,
+                        temperature=min(0.85, float(temperature)),
+                        top_p=float(top_p),
+                        repetition_penalty=1.08,
+                        pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                        eos_token_id=tokenizer.eos_token_id,
+                        use_cache=True,
+                    )
+                s_text = tokenizer.decode(s_out[0, s_prompt_len:], skip_special_tokens=True).strip()
+                del raw_s_in, s_in, s_out
+                s_tags = sanitize_llm_structure_tags(s_text, duration_seconds=duration_seconds)
+                if len(s_tags) >= 3:
+                    effective_lyrics = "\n".join([CANONICAL_INSTRUMENTAL_TAG] + s_tags)
+                    logger.info(
+                        "Stage 1a Two-Step Self-Planned Structure [5Hz-LM | %.1fs | %d sections]: %s",
+                        float(duration_seconds),
+                        len(s_tags),
+                        " -> ".join(s_tags),
+                    )
+                else:
+                    logger.warning(
+                        "Stage 1a Two-Step 5Hz-LM emitted only %d valid tags (raw=%r); keeping fallback structure.",
+                        len(s_tags),
+                        s_text[:120],
+                    )
+
+            user_prompt = f"# Caption\n{caption.strip()}\n\n# Lyric\n{effective_lyrics.strip()}\n"
             chat_prefix = tokenizer.apply_chat_template(
                 [
                     {"role": "system", "content": f"# Instruction\n{DEFAULT_LM_INSTRUCTION}\n\n"},
@@ -1200,6 +1268,7 @@ class FiveHzLMPlanner:
             planned_caption=planned_caption,
             planned_metadata=planned_meta,
             raw_text=gen_text,
+            planned_lyrics=effective_lyrics,
         )
 
     # Alias `generate` -> `plan_ephemeral` for closed-loop adaptive controller hooks
@@ -1276,6 +1345,8 @@ def build_plan_cache_key(
     repaint_end_sec: float,
     reference_audio_path: Optional[str] = None,
     instrumental: bool = False,
+    auto_structure: bool = True,
+    auto_structure_mode: str = "instruct",
     auto_hiragana: bool = True,
     lm_variant: str = "acestep-5Hz-lm-0.6B",
     lm_render_mode: str = "bf16",
@@ -1314,6 +1385,8 @@ def build_plan_cache_key(
             "repaint_end_sec": round(float(repaint_end_sec), 2),
             "reference_audio_path": reference_audio_path or "",
             "instrumental": bool(instrumental),
+            "auto_structure": bool(auto_structure),
+            "auto_structure_mode": str(auto_structure_mode or "instruct"),
             "auto_hiragana": bool(auto_hiragana),
         },
         sort_keys=True,
@@ -1444,6 +1517,8 @@ class ACE15ConditioningEngine:
         repaint_end_sec: float = 10.0,
         ref_latents_25hz: Optional[torch.Tensor] = None,
         instrumental: bool = False,
+        auto_structure: bool = True,
+        auto_structure_mode: str = "instruct",
         auto_hiragana: bool = True,
         lm_best_of_n: int = 1,
         lm_temperature: float = 0.85,
@@ -1460,7 +1535,78 @@ class ACE15ConditioningEngine:
 
         clean_prompt_tags = sanitize_prompt_text(prompt_tags)
         effective_prompt = enrich_instrumental_caption(clean_prompt_tags) if is_instrumental else clean_prompt_tags
-        effective_lyrics = CANONICAL_INSTRUMENTAL_LYRICS if is_instrumental else lyrics
+        eff_struct_mode = (auto_structure_mode or "instruct").strip().lower()
+        lm_self_plan_structure = False
+        if is_instrumental:
+            if bool(auto_structure) and eff_struct_mode != "off":
+                from src.preprocess.instrumental_structure import (
+                    _extract_user_section_tags,
+                    build_instrumental_structure,
+                )
+
+                user_manual_tags = _extract_user_section_tags(lyrics)
+                if user_manual_tags:
+                    struct_plan = build_instrumental_structure(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        user_lyrics=lyrics,
+                    )
+                    effective_lyrics = struct_plan.formatted_lyrics
+                    logger.info(
+                        "Instrumental Structure [user_tags | %.1fs | %d sections]: %s",
+                        float(duration_seconds),
+                        len(struct_plan.sections),
+                        " -> ".join(struct_plan.sections),
+                    )
+                elif eff_struct_mode == "instruct":
+                    from src.models.structure_planner import (
+                        QwenInstructStructurePlanner,
+                        resolve_instruct_planner_dir,
+                    )
+
+                    planner_dir = resolve_instruct_planner_dir(self.dit_checkpoint_dir.parent)
+                    stage0_planner = QwenInstructStructurePlanner(
+                        checkpoint_dir=planner_dir,
+                        device=self.device,
+                        dtype=self.dtype,
+                    )
+                    dyn_res = stage0_planner.plan_ephemeral(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        seed=seed,
+                        bpm=bpm,
+                        user_lyrics=lyrics,
+                    )
+                    effective_lyrics = dyn_res.plan.formatted_lyrics
+                    del stage0_planner, dyn_res
+                elif eff_struct_mode == "lm_two_step":
+                    # Pre-build CPU template as fallback; Stage 1a 5Hz-LM will overwrite via Phase 0 self-planning
+                    fallback_plan = build_instrumental_structure(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        user_lyrics="",
+                    )
+                    effective_lyrics = fallback_plan.formatted_lyrics
+                    lm_self_plan_structure = True
+                else:
+                    struct_plan = build_instrumental_structure(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        user_lyrics=lyrics,
+                    )
+                    effective_lyrics = struct_plan.formatted_lyrics
+                    logger.info(
+                        "Instrumental Auto-Structure [%s | %s | %.1fs | %d sections]: %s",
+                        struct_plan.archetype,
+                        struct_plan.source,
+                        float(duration_seconds),
+                        len(struct_plan.sections),
+                        " -> ".join(struct_plan.sections),
+                    )
+            else:
+                effective_lyrics = CANONICAL_INSTRUMENTAL_LYRICS
+        else:
+            effective_lyrics = lyrics
         effective_vocal_lang = CANONICAL_INSTRUMENTAL_LANGUAGE if is_instrumental else vocal_language
 
         # Optional CPU-only Japanese Auto-Hiragana pre-processor (0 MB VRAM, active when lang == "ja")
@@ -1538,8 +1684,11 @@ class ACE15ConditioningEngine:
                     cfg_scale=float(lm_cfg_scale),
                     repetition_penalty=float(lm_repetition_penalty),
                     loop_detector=loop_detector,
+                    self_plan_structure=lm_self_plan_structure,
                 )
                 del planner
+            if lm_self_plan_structure and lm_plan.planned_lyrics:
+                effective_lyrics = lm_plan.planned_lyrics
             if is_instrumental:
                 lm_plan.planned_caption = enrich_instrumental_caption(lm_plan.planned_caption or effective_prompt)
                 lm_plan.planned_metadata["language"] = CANONICAL_INSTRUMENTAL_LANGUAGE
@@ -1852,6 +2001,8 @@ class ACE15ConditioningEngine:
         repaint_end_sec: float = 10.0,
         ref_latents_25hz: Optional[torch.Tensor] = None,
         instrumental: bool = False,
+        auto_structure: bool = True,
+        auto_structure_mode: str = "instruct",
         auto_hiragana: bool = True,
         lm_best_of_n: int = 1,
         lm_temperature: float = 0.85,
@@ -1871,7 +2022,78 @@ class ACE15ConditioningEngine:
 
         clean_prompt_tags = sanitize_prompt_text(prompt_tags)
         effective_prompt = enrich_instrumental_caption(clean_prompt_tags) if is_instrumental else clean_prompt_tags
-        effective_lyrics = CANONICAL_INSTRUMENTAL_LYRICS if is_instrumental else lyrics
+        eff_struct_mode = (auto_structure_mode or "instruct").strip().lower()
+        lm_self_plan_structure = False
+        if is_instrumental:
+            if bool(auto_structure) and eff_struct_mode != "off":
+                from src.preprocess.instrumental_structure import (
+                    _extract_user_section_tags,
+                    build_instrumental_structure,
+                )
+
+                user_manual_tags = _extract_user_section_tags(lyrics)
+                if user_manual_tags:
+                    struct_plan = build_instrumental_structure(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        user_lyrics=lyrics,
+                    )
+                    effective_lyrics = struct_plan.formatted_lyrics
+                    logger.info(
+                        "Instrumental Structure [user_tags | %.1fs | %d sections]: %s",
+                        float(duration_seconds),
+                        len(struct_plan.sections),
+                        " -> ".join(struct_plan.sections),
+                    )
+                elif eff_struct_mode == "instruct":
+                    from src.models.structure_planner import (
+                        QwenInstructStructurePlanner,
+                        resolve_instruct_planner_dir,
+                    )
+
+                    planner_dir = resolve_instruct_planner_dir(self.dit_checkpoint_dir.parent)
+                    stage0_planner = QwenInstructStructurePlanner(
+                        checkpoint_dir=planner_dir,
+                        device=self.device,
+                        dtype=self.dtype,
+                    )
+                    dyn_res = stage0_planner.plan_ephemeral(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        seed=seed,
+                        bpm=bpm,
+                        user_lyrics=lyrics,
+                    )
+                    effective_lyrics = dyn_res.plan.formatted_lyrics
+                    del stage0_planner, dyn_res
+                elif eff_struct_mode == "lm_two_step":
+                    # Pre-build CPU template as fallback; Stage 1a 5Hz-LM will overwrite via Phase 0 self-planning
+                    fallback_plan = build_instrumental_structure(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        user_lyrics="",
+                    )
+                    effective_lyrics = fallback_plan.formatted_lyrics
+                    lm_self_plan_structure = True
+                else:
+                    struct_plan = build_instrumental_structure(
+                        prompt_tags=clean_prompt_tags,
+                        duration_seconds=duration_seconds,
+                        user_lyrics=lyrics,
+                    )
+                    effective_lyrics = struct_plan.formatted_lyrics
+                    logger.info(
+                        "Instrumental Auto-Structure [%s | %s | %.1fs | %d sections]: %s",
+                        struct_plan.archetype,
+                        struct_plan.source,
+                        float(duration_seconds),
+                        len(struct_plan.sections),
+                        " -> ".join(struct_plan.sections),
+                    )
+            else:
+                effective_lyrics = CANONICAL_INSTRUMENTAL_LYRICS
+        else:
+            effective_lyrics = lyrics
         effective_vocal_lang = CANONICAL_INSTRUMENTAL_LANGUAGE if is_instrumental else vocal_language
 
         if bool(auto_hiragana) and not is_instrumental:

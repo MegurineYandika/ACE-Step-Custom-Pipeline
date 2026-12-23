@@ -254,3 +254,72 @@ Using the **exact bit-for-bit identical Stage 2 latents** (`[1, 3000, 64]`, `bf1
 **Takeaway:**
 - **`ScragVAE` (`scragvae` / `scragvae_gguf`)** boosts high-frequency energy (`>4 kHz`) across all 5 genres (`5.86% → 6.79%` / `6.62%`), cuts Stage 3A peak VRAM by **41–49%** (`4,348.6 MB → 2,232.3–2,555.2 MB`), decodes **17–21% faster** (`5.98–6.31s/track`), and matches baseline semantic alignment (`Peak-10s CLAP = 0.6681` vs `0.6680`).
 - **`HOT-Step-CPP-PP-VAE F32`** at full `mix=1.0` improves Acid Trance (`302`, `+0.0175` to `+0.0232` CLAP) and widens dynamic range, but softens HF transients on dense guitar mixes (Prog Metal `304`, `-0.0435` CLAP) and adds `+11.6s/track`; recommended only as a subtle blend (`mix=0.25–0.40`).
+
+---
+
+## 8. Custom Hybrid Solvers (`yandika_cross_orde` / `yandika_cross_orde_sde`), LaTeX UI & Iso-NFE 63 Benchmark
+
+### 8.1 Solver Adaptation & Single-Source LaTeX Metadata (`src/scheduler.py`)
+Adapted the custom `yandika_cross_orde` and `yandika_cross_orde_sde` hybrid solvers from discrete `t: 0 → 1` Analog Bits into continuous 64-channel ACE-Step 1.5 Rectified Flow (`t: 1 → 0`, `h_n = t_{n+1} - t_n < 0`):
+- **Hybrid Non-Uniform Schedule (`build_yandika_schedule_v15`):** Linear+cosine blend `t_base = 0.55 u + 0.45 (0.5 - 0.5 cos(πu))` composed with native `timestep_shift=3.0`.
+- **Adaptive Order Switching (PCE 3-NFE → Euler 1-NFE):** Evaluates `0.40 v_p + 0.35 v_c + 0.25 v_e` for `t_n > 0.28`, switching to 1-NFE Euler for `t_n ≤ 0.28` (`23 steps = exact 63 NFE`, matching `Heun 32 / 63 NFE`).
+- **Front-Loaded Isotropic SDE (`yandika_cross_orde_sde`):** Adds `g(t) √|h_n| ε` with `g(t) = η (27/4) u(1-u)²`, `u = clip((1-t)/0.72, 0, 1)` (default `--solver-eta 0.10`), decaying smoothly to `0` at `t = 0.28`. Discrete `tanh` sharpening, `self_cond`, and tap damping were intentionally removed for continuous audio latents.
+- **Single-Source LaTeX UI:** Added `latex_formula: str` to `SolverSpec` for all **10 solvers**, rendered via KaTeX in **Gradio** (`app.py`: `gr.Markdown` + `gr.Code` copy box, 0 deprecation warnings) and **React Studio** (`api/server.py`, `frontend/src/components/ControlRack.tsx` with `katex`, **Copy LaTeX** button, and conditional `η` slider).
+
+### 8.2 Iso-NFE (`63 NFE`) 5-Genre 120s Benchmark (`wf_fp8_yandika_solver_120s`)
+Reused exact cached Stage 1 payloads (`5Hz-LM-4B FP8`, seeds `301–305`, `120.0s`) from `wf_fp8_full_120s_5run` with `DiT 4B-XL FP8`, `Default Oobleck FP32`, `htdemucs_6s clean_air`, and safetensors Dual-CLAP. Global Peak VRAM = **`4,618.0 MB`** (`≤ 7,200 MB`), Post-Purge Residual = **`0.0 MB`** (5/5 purges verified).
+
+- **JSON Artifact:** `outputs/wf_fp8_yandika_solver_120s/benchmark_summary.json`
+- **Script:** `scripts/run_yandika_solver_benchmark_120s.py`
+
+| Solver (`63 NFE`) | Steps | NFE | S2 Time (s)* | Peak VRAM S2 | Primary CLAP | Peak-10s CLAP | MusicCLAP | Rolloff 85% (Hz) | HF >4 kHz (%) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline (`Mean C`):** `heun` (`TeaCache=0.08`) | `32` | `63` | `68.70s` | `4,647.2 MB` | `0.6054` | `0.6680` | `0.0076` | `2,373.5` | `5.86%` |
+| **`yandika_cross_orde`** (Det, `TeaCache=0.0`) | **`23`** | **`63`** | `102.82s` | **`4,618.0 MB`** | **`0.6064`** | **`0.6716`** | **`0.0077`** | **`2,403.3`** | **`5.97%`** |
+| **`yandika_cross_orde_sde`** (`η=0.10`, `TeaCache=0.0`) | **`23`** | **`63`** | `101.52s` | **`4,618.0 MB`** | `0.6060` | `0.6694` | `0.0046` | `2,395.6` | `5.91%` |
+
+*\*`Mean C Heun` used `TeaCache=0.08` (~28 skipped steps), whereas `yandika_cross_orde*` executed all 63/63 forward passes without cache skipping.*
+
+| Genre (`Seed`) | `yandika_cross_orde` CLAP (`Δ`) / Peak10s / HF>4k | `yandika_cross_orde_sde` (`η=0.10`) CLAP (`Δ`) / Peak10s / HF>4k |
+| :--- | :---: | :---: |
+| **Melodic D&B (`301`)** | `0.6224` (`-0.0023`) / `0.6824` / `2.53%` | `0.6210` (`-0.0036`) / `0.6806` / `2.50%` |
+| **Acid Trance (`302`)** | `0.5583` (`+0.0044`) / `0.5941` / `13.34%` | **`0.5589` (`+0.0050`)** / `0.5906` / **`13.37%`** |
+| **Post-Rock Orch (`303`)** | `0.5684` (`-0.0031`) / `0.6519` / `1.82%` | `0.5676` (`-0.0038`) / `0.6506` / `1.75%` |
+| **Prog Metal/Djent (`304`)** | **`0.6041` (`+0.0017`)** / `0.7025` / **`6.41%`** | `0.6014` (`-0.0010`) / **`0.7051`** / `6.22%` |
+| **Jazz Fusion/Funk (`305`)** | `0.6792` (`+0.0045`) / **`0.7270`** / `5.74%` | **`0.6809` (`+0.0063`)** / `0.7203` / `5.70%` |
+
+- **Subjective Listening Evaluation (vs Baseline `Heun 32`):** **`7.9 / 10` average**; standout result on **Jazz Fusion/Funk (`seed=305`)** with **`yandika_cross_orde_sde` (`η=0.10`)**, exhibiting noticeably tighter/punchier kick drum and bass feel — matching both the largest Primary CLAP gain (`0.6747 → 0.6809`, `+0.0063`) and the theoretical front-loaded noise envelope peaking at `t ≈ 0.76` (macro transient/groove formation) before decaying to `0` at `t ≤ 0.28` (deterministic Euler lock).
+
+---
+
+## 9. Zero-`mmap` Safetensors Reader, Live Telemetry UI, Pipeline Fixes & Windows WDDM TDR Guide
+
+### 9.1 Zero-`mmap` `_DirectSafeTensorsReader` (`src/memory_manager.py`)
+- **Root Cause:** Even with `.contiguous().clone()`, Windows `MapViewOfFile` inside `safetensors.safe_open(..., framework="pt", device="cpu")` triggered native **`0xC0000005` Access Violation** at `torch/storage.py:456` (`UntypedStorage.__getitem__`) when streaming `4.99 GB` `acestep-v15-xl-sft` shards.
+- **Fix:** Replaced `mmap`-based CPU reads with `_DirectSafeTensorsReader` (pure `seek` + `readinto` into `bytearray` + `torch.frombuffer`), eliminating `MapViewOfFile` address-space exhaustion, preventing `pagefile.sys` spikes on `C:`, and completely eliminating `0xC0000005`. Verified `LOADED_OK fp8` + `UNLOADED_OK` with `-X faulthandler` in `35s`.
+
+### 9.2 Real-Time Zero-VRAM Render Telemetry & SVG Graph UI
+- **Backend Hooks:** Added optional `step_telemetry_callback` (`src/scheduler.py`: emits `{stage: "dit_step", solver, step, total_steps, t_curr, t_next, nfe, phase, g_t, v_norm, x_rms}`), optional `chunk_callback` (`src/models/acoustic.py`: emits `{stage: "vae_decode", chunk, total_chunks, chunk_sec, peak, rms}`), forwarded via `telemetry_callback` (`src/pipeline.py`) and SSE `type: "telemetry"` events (`api/server.py`). Zero overhead when inactive (CLI/batch unaffected).
+- **React Studio Component (`frontend/src/components/LiveTelemetryPanel.tsx`):** Lightweight dependency-free SVG panel displaying: (1) Live Stage Stepper (`1A/1B LM+Cond` → `2 DiT ODE` → `3A VAE Decode` → `3B PP-VAE` → `3C Master` → `4 CLAP`), (2) Schedule & Phase chart (`t` vs `step`, `PCE 3-NFE → Euler 1-NFE` zones, `g(t)` SDE overlay, reference shifted-linear line), (3) Trajectory Dynamics (`‖v_t‖` & `RMS(x_t)`), and (4) Live Stage 3A VAE Decode Chunk bars. Verified with `tsc -b && vite build` (`2.22s`).
+
+### 9.3 Pipeline Bugs Fixed During Web Studio Testing
+1. **`NameError: name 'eff_seed' is not defined` (`src/pipeline.py`):** Fixed `sde_seed=eff_seed + 31337` → `sde_seed=int(req.seed) + 31337` inside `CustomACEStepPipeline.generate()`.
+2. **`auto_adaptive=True` Silent Solver/Steps Override (`src/pipeline.py`):** Previously `resolve_initial_adaptive_plan()` unconditionally replaced the user's selected `solver_name` and `num_inference_steps` with `heun` / `32`. Updated `generate()` to preserve explicit user `solver_name` and `num_inference_steps` while keeping all adaptive guardrails (CLAP sanitizer, vocal suppression, LM rep penalty, CFG interval).
+
+### 9.4 Windows WDDM GPU TDR (`nvlddmkm` Event ID `153`) Diagnosis & Mitigation
+During concurrent Web Studio rendering (PyTorch FP8 CUDA + browser GPU acceleration + Windows 11 `dwm.exe` sharing the single 8 GB RTX 4060 Laptop GPU), Windows logged:
+```text
+Source: nvlddmkm | Event ID: 153 | Level: Error
+\Device\000000ba
+Error occurred on GPUID: 100
+```
+- **Cause:** Standard Windows WDDM TDR (*Timeout Detection & Recovery*) driver reset when a CUDA workload/allocation stalls the shared GPU queue past the default `2s` `TdrDelay`, occasionally hanging `dwm.exe` / hardware cursor overlay. (Confirmed GPU driver timeout, not RAM/CPU/SSD fault.)
+- **Mitigations:**
+  1. Emergency recovery shortcut (before hard reboot): **`Win + Ctrl + Shift + B`**.
+  2. Disable **Hardware Acceleration** in Chrome/Edge while running `run_web.bat` to avoid MPO/GPU queue contention.
+  3. Increase WDDM TDR timeout from `2s → 10s` (PowerShell **Administrator**, then restart):
+     ```powershell
+     New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" -Name "TdrDelay" -Value 10 -PropertyType DWord -Force
+     New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" -Name "TdrDdiDelay" -Value 10 -PropertyType DWord -Force
+     ```
+  4. Keep the **NVIDIA Studio Driver** updated for optimal CUDA + Windows 11 `dwm.exe` stability.

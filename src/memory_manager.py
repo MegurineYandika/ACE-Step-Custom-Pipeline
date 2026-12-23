@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import json
 import logging
 import os
+import struct
 import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, asdict
@@ -20,9 +22,100 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Ty
 
 import psutil
 import torch
-from safetensors import safe_open
+from safetensors import safe_open as _hf_safe_open
 
 logger = logging.getLogger("acestep.memory")
+
+_SAFETENSORS_DTYPE_MAP: Dict[str, torch.dtype] = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+}
+if hasattr(torch, "float8_e4m3fn"):
+    _SAFETENSORS_DTYPE_MAP["F8_E4M3"] = torch.float8_e4m3fn
+if hasattr(torch, "float8_e5m2"):
+    _SAFETENSORS_DTYPE_MAP["F8_E5M2"] = torch.float8_e5m2
+
+
+class _DirectSafeTensorsReader:
+    """Zero-mmap safetensors shard reader using `seek` + `readinto` + `torch.frombuffer`.
+
+    Eliminates Windows `0xC0000005` access violations inside PyTorch `UntypedStorage.__getitem__`
+    on >4 GB shards (e.g. `acestep-v15-xl-sft` 4.99 GB shards) and prevents Windows virtual-memory
+    commit / `pagefile.sys` spikes caused by `MapViewOfFile`.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._path = Path(path)
+        self._fh = open(self._path, "rb")
+        header_len_bytes = self._fh.read(8)
+        if len(header_len_bytes) != 8:
+            self._fh.close()
+            raise EOFError(f"Invalid safetensors header in {self._path}")
+        header_len = struct.unpack("<Q", header_len_bytes)[0]
+        header_raw = self._fh.read(header_len)
+        if len(header_raw) != header_len:
+            self._fh.close()
+            raise EOFError(f"Truncated safetensors header in {self._path}")
+        raw_meta = json.loads(header_raw.decode("utf-8"))
+        self._data_base = 8 + header_len
+        self._tensors: Dict[str, Tuple[str, Tuple[int, ...], int, int]] = {}
+        for k, v in raw_meta.items():
+            if k == "__metadata__":
+                continue
+            offsets = v["data_offsets"]
+            self._tensors[k] = (
+                str(v["dtype"]),
+                tuple(int(d) for d in v["shape"]),
+                int(offsets[0]),
+                int(offsets[1]),
+            )
+
+    def keys(self) -> List[str]:
+        return list(self._tensors.keys())
+
+    def get_tensor(self, key: str) -> torch.Tensor:
+        dtype_str, shape, start, end = self._tensors[key]
+        tdtype = _SAFETENSORS_DTYPE_MAP.get(dtype_str)
+        if tdtype is None:
+            raise ValueError(f"Unsupported safetensors dtype '{dtype_str}' for key '{key}'")
+        nbytes = end - start
+        if nbytes <= 0:
+            return torch.empty(shape, dtype=tdtype)
+        self._fh.seek(self._data_base + start)
+        buf = bytearray(nbytes)
+        mv = memoryview(buf)
+        read_total = 0
+        while read_total < nbytes:
+            n = self._fh.readinto(mv[read_total:])
+            if not n:
+                raise EOFError(f"Truncated safetensors shard {self._path} while reading '{key}'")
+            read_total += n
+        return torch.frombuffer(buf, dtype=tdtype).reshape(shape)
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()
+
+    def __enter__(self) -> "_DirectSafeTensorsReader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def safe_open(path: str | Path, framework: str = "pt", device: str = "cpu"):
+    """Drop-in `safe_open` using zero-mmap direct I/O on Windows (prevents 0xC0000005 & pagefile spikes)."""
+    if framework == "pt" and str(device) == "cpu":
+        return _DirectSafeTensorsReader(path)
+    return _hf_safe_open(str(path), framework=framework, device=device)
 
 VRAM_CEILING_GB: float = 7.2
 VRAM_CEILING_MB: float = VRAM_CEILING_GB * 1024.0

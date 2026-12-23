@@ -13,8 +13,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import soundfile as sf
 import torch
@@ -320,6 +321,7 @@ class AcousticVAEV15:
         latents: torch.Tensor,
         chunk_size: int = 375,
         overlap: int = 50,
+        chunk_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Tuple[torch.Tensor, int]:
         """Decode `[B, T_25hz, 64]` or `[B, 64, T_25hz]` latents using a pre-loaded FP32 `AutoencoderOobleck`."""
         if latents.ndim != 3:
@@ -338,9 +340,19 @@ class AcousticVAEV15:
         )
         with autocast_disabled:
             if total_frames <= chunk_size:
+                t_ch = time.perf_counter()
                 dec = vae.decode(latents_bct)
                 wav = dec.sample[0].detach().cpu().float()
                 del dec
+                if chunk_callback is not None:
+                    chunk_callback({
+                        "stage": "vae_decode",
+                        "chunk": 1,
+                        "total_chunks": 1,
+                        "chunk_sec": round(time.perf_counter() - t_ch, 3),
+                        "peak": round(float(wav.abs().max().item()), 4),
+                        "rms": round(float(wav.pow(2).mean().sqrt().item()), 4),
+                    })
             else:
                 stride = max(1, chunk_size - 2 * overlap)
                 num_steps = math.ceil(total_frames / stride)
@@ -350,6 +362,7 @@ class AcousticVAEV15:
                 upsample: Optional[float] = None
 
                 for i in range(num_steps):
+                    t_ch = time.perf_counter()
                     core_start = i * stride
                     core_end = min(core_start + stride, total_frames)
                     win_start = max(0, core_start - overlap)
@@ -372,6 +385,15 @@ class AcousticVAEV15:
                     if core_len > 0:
                         final_audio[:, write_pos : write_pos + core_len] = core_audio[:, :core_len]
                         write_pos += core_len
+                    if chunk_callback is not None:
+                        chunk_callback({
+                            "stage": "vae_decode",
+                            "chunk": i + 1,
+                            "total_chunks": num_steps,
+                            "chunk_sec": round(time.perf_counter() - t_ch, 3),
+                            "peak": round(float(core_audio.abs().max().item()), 4),
+                            "rms": round(float(core_audio.pow(2).mean().sqrt().item()), 4),
+                        })
                     del audio_chunk, core_audio
                 wav = final_audio[:, :write_pos]
         del latents_bct
@@ -386,11 +408,18 @@ class AcousticVAEV15:
         latents: torch.Tensor,
         chunk_size: int = 375,
         overlap: int = 50,
+        chunk_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Tuple[torch.Tensor, int]:
         """Stage-3 Ephemeral Oobleck Decoder pass in full `fp32` with tiled overlap-discard."""
         vae = self._load_oobleck_bf16(load_encoder=False, load_decoder=True, load_dtype=torch.float32)
         try:
-            return self.decode_with_loaded_decoder(vae, latents, chunk_size=chunk_size, overlap=overlap)
+            return self.decode_with_loaded_decoder(
+                vae,
+                latents,
+                chunk_size=chunk_size,
+                overlap=overlap,
+                chunk_callback=chunk_callback,
+            )
         finally:
             del vae
             purge_memory("stage3_oobleck_decoder", device=self.device)

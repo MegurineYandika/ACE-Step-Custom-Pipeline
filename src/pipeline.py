@@ -312,6 +312,7 @@ class SynthesisRequest:
     lyrics: str = ""
     duration_seconds: float = 30.0
     solver_name: str = "heun"
+    solver_eta: float = 0.10
     num_inference_steps: int = 32
     guidance_scale: float = 7.0
     timestep_shift: float = 3.0
@@ -362,6 +363,10 @@ class SynthesisRequest:
     remix_mode: str = REMIX_MODE_STYLE_COVER
     # First-class Instrumental Mode (overrides lyrics with canonical [Instrumental] + vocal-suppression CFG)
     instrumental: bool = False
+    # Suno-style Auto-Adapt Song Structure blueprint when Instrumental Mode is enabled
+    auto_structure: bool = True
+    # Structure planner backend: "instruct" (Stage 0 Qwen3-1.7B), "lm_two_step" (Stage 1a 5Hz-LM), "template" (CPU), "off"
+    auto_structure_mode: str = "instruct"
     # Optional CPU-only Japanese Auto-Hiragana pre-processor (active when vocal_language == "ja")
     auto_hiragana: bool = True
     # Optional Stage 3A VAE decoder selection (`default`, `scragvae`, `scragvae_gguf`) & custom path
@@ -606,6 +611,8 @@ class CustomACEStepPipeline:
             repaint_end_sec=req.repaint_end_sec,
             reference_audio_path=req.reference_audio_path,
             instrumental=req.instrumental,
+            auto_structure=req.auto_structure,
+            auto_structure_mode=req.auto_structure_mode,
             auto_hiragana=req.auto_hiragana,
             lm_variant=req.lm_variant,
             lm_render_mode=resolved_lm_render_mode,
@@ -671,6 +678,8 @@ class CustomACEStepPipeline:
             repaint_end_sec=req.repaint_end_sec,
             ref_latents_25hz=ref_latents_25hz,
             instrumental=req.instrumental,
+            auto_structure=req.auto_structure,
+            auto_structure_mode=req.auto_structure_mode,
             auto_hiragana=req.auto_hiragana,
             lm_best_of_n=req.lm_best_of_n,
             lm_temperature=req.lm_temperature,
@@ -693,6 +702,7 @@ class CustomACEStepPipeline:
         req: SynthesisRequest,
         progress_callback: Optional[Callable[[str, float], None]] = None,
         keep_plan_cache: bool = False,
+        telemetry_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> SynthesisResult:
         """Execute full end-to-end ACE-Step 1.5 synthesis with strict RAM/VRAM telemetry & CLAP scoring."""
         req = replace(req, prompt_tags=sanitize_prompt_text(req.prompt_tags))
@@ -719,8 +729,8 @@ class CustomACEStepPipeline:
                 lm_best_of_n=int(adaptive_init["lm_best_of_n"]),
                 lm_static_cache=bool(adaptive_init["lm_static_cache"]),
                 lm_repetition_penalty=float(adaptive_init["base_rep_penalty"]),
-                solver_name=str(adaptive_init["solver_name"]),
-                num_inference_steps=int(adaptive_init["num_inference_steps"]),
+                solver_name=(req.solver_name or str(adaptive_init["solver_name"])),
+                num_inference_steps=(int(req.num_inference_steps) if req.num_inference_steps else int(adaptive_init["num_inference_steps"])),
                 refine=bool(adaptive_init["refine"]),
                 refine_denoise=float(adaptive_init["refine_denoise"]),
                 guidance_scale=float(adaptive_init["guidance_scale"]),
@@ -1083,6 +1093,8 @@ class CustomACEStepPipeline:
             shift=req.timestep_shift,
             time_scale=1.0,
             buffer_dtype=self.dtype,
+            eta=req.solver_eta,
+            sde_seed=int(req.seed) + 31337,
         )
 
         is_remix_mode = bool(plan.is_remix_mode)
@@ -1114,6 +1126,7 @@ class CustomACEStepPipeline:
                         f"Stage 2/4 [{req.solver_name} O{sampler.order}]: step {s}/{tot} (NFE={sampler.nfe_count})",
                         0.25 + 0.45 * (s / max(1, tot)),
                     ),
+                    step_telemetry_callback=telemetry_callback,
                 )
                 denoised_latents = integration.latents.detach().to(device=self.device, dtype=self.dtype)
                 int_solver_name = integration.solver_name
@@ -1274,7 +1287,10 @@ class CustomACEStepPipeline:
             int(denoised_latents.shape[2]),
             int(denoised_latents.shape[1]),
         ]
-        waveform, sr = vae.decode_latents_to_waveform(denoised_latents)
+        waveform, sr = vae.decode_latents_to_waveform(
+            denoised_latents,
+            chunk_callback=telemetry_callback,
+        )
         stage_shapes["vae_audio_output"] = list(waveform.shape)
         stage_telemetry["stage_shapes"] = stage_shapes
         logger.info(
@@ -2237,6 +2253,7 @@ class CustomACEStepPipeline:
         res_req = stage1_payload.get("resolved_request", {})
         eff_seed = int(stage1_payload.get("seed", req.seed))
         solver_name = str(res_req.get("solver_name", req.solver_name))
+        solver_eta = float(res_req.get("solver_eta", req.solver_eta))
         steps = int(res_req.get("num_inference_steps", req.num_inference_steps))
         guidance = float(res_req.get("guidance_scale", req.guidance_scale))
         shift = float(res_req.get("timestep_shift", req.timestep_shift))
@@ -2344,6 +2361,8 @@ class CustomACEStepPipeline:
             shift=shift,
             time_scale=1.0,
             buffer_dtype=self.dtype,
+            eta=solver_eta,
+            sde_seed=eff_seed + 31337,
         )
         refined_applied = False
         refine_denoise_eff = 0.0

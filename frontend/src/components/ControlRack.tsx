@@ -1,4 +1,19 @@
-import type { GeneratePayload, HealthResponse } from '../api/client';
+import { useMemo, useState } from 'react';
+import katex from 'katex';
+import type { GeneratePayload, HealthResponse, SolverOption } from '../api/client';
+
+const FALLBACK_SOLVERS: SolverOption[] = [
+  {
+    id: 'heun',
+    name: '[Order 2] Heun RK2 (Trapezoidal Predictor-Corrector, 2 NFE/step)',
+    order: 2,
+    group: 'Order 2',
+    nfe_label: '2 NFE/step',
+    description: 'Explicit trapezoidal predictor-corrector (skips corrector at final t=0).',
+    latex_formula:
+      'k_1 = v_\\theta(x_n, t_n), \\quad k_2 = v_\\theta(x_n + h_n k_1, t_{n+1}), \\quad x_{n+1} = x_n + \\frac{h_n}{2}(k_1 + k_2)',
+  },
+];
 
 interface Props {
   health: HealthResponse | null;
@@ -9,11 +24,40 @@ interface Props {
 }
 
 export function ControlRack({ health, payload, onChange, onGenerate, busy }: Props) {
+  const [copiedLatex, setCopiedLatex] = useState(false);
   const [cfgStart, cfgEnd] = (payload.cfg_interval || '0.0,0.92').split(',').map((v) => parseFloat(v) || 0);
   const setCfg = (s: number, e: number) => {
     const lo = Math.min(s, e).toFixed(2);
     const hi = Math.max(s, e).toFixed(2);
     onChange({ cfg_interval: `${lo},${hi}` });
+  };
+
+  const solversList = health?.solvers?.length ? health.solvers : FALLBACK_SOLVERS;
+  const activeSolver = useMemo(
+    () => solversList.find((s) => s.id === payload.solver_name) ?? solversList[0],
+    [solversList, payload.solver_name]
+  );
+
+  const renderedKatexHtml = useMemo(() => {
+    const tex = activeSolver?.latex_formula || '';
+    if (!tex) return '';
+    try {
+      return katex.renderToString(tex, { displayMode: true, throwOnError: false });
+    } catch {
+      return '';
+    }
+  }, [activeSolver?.latex_formula]);
+
+  const handleCopyLatex = async () => {
+    const tex = activeSolver?.latex_formula || '';
+    if (!tex) return;
+    try {
+      await navigator.clipboard.writeText(tex);
+      setCopiedLatex(true);
+      setTimeout(() => setCopiedLatex(false), 1600);
+    } catch {
+      // Clipboard API unavailable in non-secure contexts
+    }
   };
 
   return (
@@ -172,7 +216,7 @@ export function ControlRack({ health, payload, onChange, onGenerate, busy }: Pro
               value={payload.solver_name}
               onChange={(e) => onChange({ solver_name: e.target.value })}
             >
-              {(health?.solvers ?? [{ id: 'heun', name: 'Heun (Order 2)', order: 2 }]).map((s) => (
+              {solversList.map((s) => (
                 <option key={s.id} value={s.id}>{s.name}</option>
               ))}
             </select>
@@ -189,6 +233,44 @@ export function ControlRack({ health, payload, onChange, onGenerate, busy }: Pro
             />
           </label>
         </div>
+        {activeSolver?.latex_formula && (
+          <div className="formula-card">
+            <div className="formula-card-header">
+              <span className="formula-card-title">
+                {activeSolver.group || `Order ${activeSolver.order}`} • {activeSolver.nfe_label || 'ODE Solver'}
+              </span>
+              <button
+                type="button"
+                className="formula-copy-btn"
+                onClick={handleCopyLatex}
+                title="Copy raw LaTeX formula for Overleaf / Thesis"
+              >
+                {copiedLatex ? 'Copied LaTeX!' : 'Copy LaTeX'}
+              </button>
+            </div>
+            {activeSolver.description && (
+              <div className="formula-desc">{activeSolver.description}</div>
+            )}
+            <div
+              className="formula-katex"
+              dangerouslySetInnerHTML={{ __html: renderedKatexHtml }}
+            />
+            <div className="formula-raw">{activeSolver.latex_formula}</div>
+          </div>
+        )}
+        {payload.solver_name === 'yandika_cross_orde_sde' && (
+          <label className="field">
+            SDE Noise Scale (η): {payload.solver_eta.toFixed(2)}
+            <input
+              type="range"
+              min={0.0}
+              max={0.30}
+              step={0.01}
+              value={payload.solver_eta}
+              onChange={(e) => onChange({ solver_eta: parseFloat(e.target.value) })}
+            />
+          </label>
+        )}
         <div className="field-row">
           <label className="field">
             Duration (s): {payload.duration_seconds}

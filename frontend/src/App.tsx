@@ -8,9 +8,11 @@ import {
   submitWavefrontBenchmark,
   subscribeJobEvents,
   triggerPurge,
+  type DitStepTelemetry,
   type GeneratePayload,
   type HealthResponse,
   type OutputFileItem,
+  type VaeChunkTelemetry,
 } from './api/client';
 import { AudioWorkspace } from './components/AudioWorkspace';
 import { ControlRack } from './components/ControlRack';
@@ -23,6 +25,7 @@ const DEFAULT_PAYLOAD: GeneratePayload = {
   lyrics: '',
   duration_seconds: 30,
   solver_name: 'heun',
+  solver_eta: 0.1,
   num_inference_steps: 32,
   guidance_scale: 4.3,
   timestep_shift: 3.0,
@@ -68,6 +71,8 @@ export function App() {
   const [stemPath, setStemPath] = useState('');
   const [stemUrls, setStemUrls] = useState<Record<string, string>>({});
   const [stemZipUrl, setStemZipUrl] = useState<string | null>(null);
+  const [ditSteps, setDitSteps] = useState<DitStepTelemetry[]>([]);
+  const [vaeChunks, setVaeChunks] = useState<VaeChunkTelemetry[]>([]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -108,6 +113,49 @@ export function App() {
         if (evt.type === 'progress') {
           setStatusMsg(evt.message ?? 'Running...');
           setProgress(evt.progress ?? 0);
+        } else if (evt.type === 'telemetry') {
+          if (evt.stage === 'dit_step' && evt.step != null) {
+            setDitSteps((prev) => {
+              const nextItem: DitStepTelemetry = {
+                stage: 'dit_step',
+                solver: evt.solver || 'heun',
+                step: evt.step!,
+                total_steps: evt.total_steps || 1,
+                t_curr: evt.t_curr ?? 0,
+                t_next: evt.t_next ?? 0,
+                nfe: evt.nfe ?? 0,
+                phase: evt.phase || 'O2',
+                g_t: evt.g_t ?? 0,
+                v_norm: evt.v_norm ?? 0,
+                x_rms: evt.x_rms ?? 0,
+              };
+              const idx = prev.findIndex((p) => p.step === nextItem.step);
+              if (idx >= 0) {
+                const cp = prev.slice();
+                cp[idx] = nextItem;
+                return cp;
+              }
+              return [...prev, nextItem];
+            });
+          } else if (evt.stage === 'vae_decode' && evt.chunk != null) {
+            setVaeChunks((prev) => {
+              const nextChunk: VaeChunkTelemetry = {
+                stage: 'vae_decode',
+                chunk: evt.chunk!,
+                total_chunks: evt.total_chunks || 1,
+                chunk_sec: evt.chunk_sec ?? 0,
+                peak: evt.peak ?? 0,
+                rms: evt.rms ?? 0,
+              };
+              const idx = prev.findIndex((c) => c.chunk === nextChunk.chunk);
+              if (idx >= 0) {
+                const cp = prev.slice();
+                cp[idx] = nextChunk;
+                return cp;
+              }
+              return [...prev, nextChunk];
+            });
+          }
         } else if (evt.type === 'done') {
           setProgress(1);
           setStatusMsg('Completed.');
@@ -129,6 +177,8 @@ export function App() {
     setBusy(true);
     setError(null);
     setProgress(0.02);
+    setDitSteps([]);
+    setVaeChunks([]);
     setStatusMsg('Submitting synthesis job...');
     try {
       const { job_id } = await submitGenerate(payload);
@@ -217,6 +267,11 @@ export function App() {
                 setStemPath(p);
                 setTab('stems');
               }}
+              ditSteps={ditSteps}
+              vaeChunks={vaeChunks}
+              activeSolver={payload.solver_name}
+              busy={busy}
+              shift={payload.timestep_shift}
             />
           )}
           {tab === 'benchmark' && (

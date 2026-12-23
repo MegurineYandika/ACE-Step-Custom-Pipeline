@@ -136,7 +136,10 @@ def _gpu_worker_loop() -> None:
             def _cb(msg: str, frac: float) -> None:
                 _append_job_event(job_id, "progress", {"message": msg, "progress": round(float(frac), 4)})
 
-            result = fn(_cb)
+            def _tel_cb(payload: Dict[str, Any]) -> None:
+                _append_job_event(job_id, "telemetry", payload)
+
+            result = fn(_cb, _tel_cb) if getattr(fn, "_accepts_telemetry", False) else fn(_cb)
             _append_job_event(job_id, "done", {"message": "Completed", "progress": 1.0, "result": result})
         except Exception as exc:
             logger.exception("GPU job %s failed", job_id)
@@ -193,6 +196,7 @@ class GeneratePayload(BaseModel):
     lyrics: str = ""
     duration_seconds: float = 30.0
     solver_name: str = "heun"
+    solver_eta: float = 0.10
     num_inference_steps: int = 32
     guidance_scale: float = 4.3
     timestep_shift: float = 3.0
@@ -216,6 +220,8 @@ class GeneratePayload(BaseModel):
     refine: bool = False
     refine_denoise: float = 0.20
     instrumental: bool = True
+    auto_structure: bool = True
+    auto_structure_mode: str = "instruct"
     auto_hiragana: bool = True
     vae_variant: str = DEFAULT_VAE_VARIANT
     vae_custom_path: Optional[str] = None
@@ -298,7 +304,15 @@ def api_health() -> Dict[str, Any]:
             for k, label in ALLOWED_PP_VAE_VARIANTS.items()
         ],
         "solvers": [
-            {"id": k, "name": SOLVER_REGISTRY[k].display_name, "order": SOLVER_REGISTRY[k].order}
+            {
+                "id": k,
+                "name": SOLVER_REGISTRY[k].display_name,
+                "order": SOLVER_REGISTRY[k].order,
+                "group": SOLVER_REGISTRY[k].group,
+                "nfe_label": SOLVER_REGISTRY[k].nfe_label,
+                "description": SOLVER_REGISTRY[k].description,
+                "latex_formula": SOLVER_REGISTRY[k].latex_formula,
+            }
             for k in SUPPORTED_SOLVERS
         ],
         "master_profiles": list(MASTER_PROFILES),
@@ -322,13 +336,17 @@ def api_purge() -> Dict[str, Any]:
 
 @app.post("/api/generate")
 def api_generate(payload: GeneratePayload) -> Dict[str, Any]:
-    def _run(cb: Callable[[str, float], None]) -> Dict[str, Any]:
+    def _run(
+        cb: Callable[[str, float], None],
+        tel_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         pipe = _get_pipeline()
         req = SynthesisRequest(
             prompt_tags=payload.prompt_tags,
             lyrics=payload.lyrics,
             duration_seconds=payload.duration_seconds,
             solver_name=payload.solver_name,
+            solver_eta=payload.solver_eta,
             num_inference_steps=payload.num_inference_steps,
             guidance_scale=payload.guidance_scale,
             timestep_shift=payload.timestep_shift,
@@ -352,6 +370,8 @@ def api_generate(payload: GeneratePayload) -> Dict[str, Any]:
             refine=payload.refine,
             refine_denoise=payload.refine_denoise,
             instrumental=payload.instrumental,
+            auto_structure=payload.auto_structure,
+            auto_structure_mode=payload.auto_structure_mode,
             auto_hiragana=payload.auto_hiragana,
             vae_variant=payload.vae_variant,
             vae_custom_path=payload.vae_custom_path,
@@ -372,7 +392,7 @@ def api_generate(payload: GeneratePayload) -> Dict[str, Any]:
             audio_format=payload.audio_format,
             output_dir=payload.output_dir,
         )
-        res = pipe.generate(req, progress_callback=cb)
+        res = pipe.generate(req, progress_callback=cb, telemetry_callback=tel_cb)
         stems_urls: Dict[str, str] = {}
         zip_url: Optional[str] = None
         if res.stem_result is not None:
@@ -391,13 +411,17 @@ def api_generate(payload: GeneratePayload) -> Dict[str, Any]:
             "stems_zip_url": zip_url,
         }
 
+    _run._accepts_telemetry = True  # type: ignore[attr-defined]
     job_id = _enqueue_job("generate", _run)
     return {"job_id": job_id, "status": "queued"}
 
 
 @app.post("/api/benchmark/wavefront")
 def api_benchmark_wavefront(payload: WavefrontBenchmarkPayload) -> Dict[str, Any]:
-    def _run(cb: Callable[[str, float], None]) -> Dict[str, Any]:
+    def _run(
+        cb: Callable[[str, float], None],
+        tel_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         pipe = _get_pipeline()
         runner = WavefrontBatchRunner(
             pipeline=pipe,
@@ -478,7 +502,10 @@ def api_stems_split(payload: StemSplitPayload) -> Dict[str, Any]:
     if not raw_path.is_file():
         raise HTTPException(status_code=404, detail=f"Audio file not found: {payload.audio_path}")
 
-    def _run(cb: Callable[[str, float], None]) -> Dict[str, Any]:
+    def _run(
+        cb: Callable[[str, float], None],
+        tel_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         cb("Loading ephemeral htdemucs_6s...", 0.15)
         res = separate_audio_6stems(
             raw_path,

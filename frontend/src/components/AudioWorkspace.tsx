@@ -1,4 +1,5 @@
-import type { OutputFileItem } from '../api/client';
+import type { DitStepTelemetry, OutputFileItem, VaeChunkTelemetry } from '../api/client';
+import { LiveTelemetryPanel } from './LiveTelemetryPanel';
 
 interface Props {
   result: any | null;
@@ -7,9 +8,26 @@ interface Props {
   error: string | null;
   outputs: OutputFileItem[];
   onSelectForStems: (path: string) => void;
+  ditSteps: DitStepTelemetry[];
+  vaeChunks: VaeChunkTelemetry[];
+  activeSolver: string;
+  busy: boolean;
+  shift?: number;
 }
 
-export function AudioWorkspace({ result, statusMsg, progress, error, outputs, onSelectForStems }: Props) {
+export function AudioWorkspace({
+  result,
+  statusMsg,
+  progress,
+  error,
+  outputs,
+  onSelectForStems,
+  ditSteps,
+  vaeChunks,
+  activeSolver,
+  busy,
+  shift = 3.0,
+}: Props) {
   const rec = result?.record;
   const audioUrl: string | null = result?.audio_url ?? null;
 
@@ -28,6 +46,15 @@ export function AudioWorkspace({ result, statusMsg, progress, error, outputs, on
           </div>
         )}
       </div>
+
+      <LiveTelemetryPanel
+        ditSteps={ditSteps}
+        vaeChunks={vaeChunks}
+        activeSolver={activeSolver}
+        statusMsg={statusMsg}
+        busy={busy}
+        shift={shift}
+      />
 
       <div className="section-card">
         <div className="section-title">Master Output</div>

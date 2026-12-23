@@ -17,6 +17,10 @@ export interface SolverOption {
   id: string;
   name: string;
   order: number;
+  group?: string;
+  nfe_label?: string;
+  description?: string;
+  latex_formula?: string;
 }
 
 export interface HealthResponse {
@@ -41,6 +45,7 @@ export interface GeneratePayload {
   lyrics: string;
   duration_seconds: number;
   solver_name: string;
+  solver_eta: number;
   num_inference_steps: number;
   guidance_scale: number;
   timestep_shift: number;
@@ -80,13 +85,53 @@ export interface OutputFileItem {
   mtime: number;
 }
 
+export interface DitStepTelemetry {
+  stage: 'dit_step';
+  solver: string;
+  step: number;
+  total_steps: number;
+  t_curr: number;
+  t_next: number;
+  nfe: number;
+  phase: string;
+  g_t: number;
+  v_norm: number;
+  x_rms: number;
+}
+
+export interface VaeChunkTelemetry {
+  stage: 'vae_decode';
+  chunk: number;
+  total_chunks: number;
+  chunk_sec: number;
+  peak: number;
+  rms: number;
+}
+
 export interface JobEvent {
-  type: 'progress' | 'log' | 'done' | 'error';
+  type: 'progress' | 'log' | 'telemetry' | 'done' | 'error';
   ts: number;
   message?: string;
   progress?: number;
   result?: any;
   error?: string;
+  // Telemetry payload fields (flattened by server)
+  stage?: 'dit_step' | 'vae_decode' | string;
+  solver?: string;
+  step?: number;
+  total_steps?: number;
+  t_curr?: number;
+  t_next?: number;
+  nfe?: number;
+  phase?: string;
+  g_t?: number;
+  v_norm?: number;
+  x_rms?: number;
+  chunk?: number;
+  total_chunks?: number;
+  chunk_sec?: number;
+  peak?: number;
+  rms?: number;
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
